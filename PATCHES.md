@@ -40,10 +40,18 @@ reply text. A final reply may omit its text (`250\r\n`). Fork tests:
 without reading a reply. `pipeline` writes a group of commands while reading
 their replies in order, gives each reply to the caller as it arrives, including
 those before an I/O error, and stops writing when the caller says so (after a
-421). Boundless: `pipeline_preserves_order_when_the_server_waits_for_the_complete_group`,
+421). It also reports each command's index once its line and payload were
+written and flushed, never after a write error: a caller learns that a group's
+message-ending command (BDAT or BURL LAST) completed its write before the reply.
+Upstream's `message_iter` writes and flushes the message before reading its
+reply; the report is a synchronous call after that same flush, with no new
+task, cancellation or ordering. Fork test:
+`pipeline_reports_each_flushed_command_and_none_after_a_write_error`.
+Boundless: `pipeline_preserves_order_when_the_server_waits_for_the_complete_group`,
 `failed_pipeline_keeps_received_replies_available_without_replay`,
 `pipeline_drains_early_replies_while_large_bdat_is_backpressured`,
-`independent_exim_pipelining_chunking_dsn_and_partial_recipients`.
+`independent_exim_pipelining_chunking_dsn_and_partial_recipients`,
+`a_pipeline_stopped_after_its_last_chunk_reports_it_sent`.
 
 ### DATA through the upstream codec
 
@@ -87,6 +95,7 @@ library tests build and run without TLS.
 cumulative byte bound, other checks unchanged.
 2026-10-10: replies are returned without the raw bytes they were read from,
 and `DataEncoder` became private to `write_data`.
+2026-11-02: `pipeline` takes a `written(index)` report (Boundless #68).
 
 ## Fixed locked certificate verification (#312)
 

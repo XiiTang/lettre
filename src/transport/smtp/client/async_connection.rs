@@ -146,24 +146,29 @@ impl AsyncSmtpConnection {
     /// Drive pipeline writing and ordered reply parsing together. The callback
     /// sees each validated reply immediately, including replies before an I/O
     /// error. Returning false stops the writer (for example after SMTP 421).
+    /// `written` receives each command's index once its line and payload were
+    /// written and flushed, in order, and never after a write error.
     /// Cancellation drops both borrowed halves; the caller retires the transport.
-    pub async fn pipeline<F>(
+    pub async fn pipeline<F, W>(
         &mut self,
         commands: &[(&[u8], Option<&[u8]>)],
         mut response: F,
+        mut written: W,
     ) -> Result<usize, Error>
     where
         F: FnMut(Response) -> bool,
+        W: FnMut(usize),
     {
         let (read, mut write) = (&mut self.stream).split();
         let mut read = BufReader::with_capacity(1, read);
         let writer = async {
-            for (line, payload) in commands {
+            for (index, (line, payload)) in commands.iter().enumerate() {
                 write.write_all(line).await.map_err(error::network)?;
                 if let Some(payload) = payload {
                     write.write_all(payload).await.map_err(error::network)?;
                 }
                 write.flush().await.map_err(error::network)?;
+                written(index);
             }
             Ok::<(), Error>(())
         };
