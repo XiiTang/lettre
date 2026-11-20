@@ -160,6 +160,11 @@ impl FromStr for Response {
 }
 
 impl Response {
+    /// Consume a reply without copying its potentially private text.
+    pub fn into_parts(self) -> (Code, Vec<String>) {
+        (self.code, self.message)
+    }
+
     /// Creates a new `Response`
     pub fn new(code: Code, message: Vec<String>) -> Response {
         Response { code, message }
@@ -351,12 +356,18 @@ impl ResponseParser {
 
         let line = &read[self.line_start..];
         self.line_start = read.len();
-        parse_line(line)
-            .and_then(|(_, line)| self.push(line))
+        self.parse_line(line)
+            .map(|(_, response)| response)
             .map_err(|e| match e {
                 nom::Err::Error(e) | nom::Err::Failure(e) => error::response(e.to_string()),
                 nom::Err::Incomplete(_) => error::response("incomplete response"),
             })
+    }
+
+    /// Parse one complete CRLF-terminated line without rendering parser errors.
+    pub(crate) fn parse_line<'a>(&mut self, line: &'a str) -> IResult<&'a str, Option<Response>> {
+        let (rest, line) = parse_line(line)?;
+        Ok((rest, self.push(line)?))
     }
 
     /// Adds a line to the reply. Returns the reply if that was its last line.
