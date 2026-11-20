@@ -30,8 +30,10 @@ uses the status and lines in `src/protocols/smtp/wire.rs` for its result and
 record. Its reader retains the 1000-byte line limit, CRLF requirement and
 100,000-byte total limit. A framing or parse failure returns the bytes already
 read in a zeroized `UnparsedResponse` with a static diagnostic. I/O errors
-still return a network error. `Response::into_parts` moves reply lines without
-copying them.
+still return a network error. The incremental parser holds copied continuation
+text while the reply is incomplete. It clears those copies on failure or
+cancellation, including partial AUTH replies. `Response::into_parts` moves
+completed reply lines to Boundless, which clears them on release.
 
 Upstream `read_response` keeps its cumulative read cap, tolerates a bare LF
 within a line and turns negative replies into errors. The supplied path shares

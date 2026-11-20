@@ -340,7 +340,8 @@ pub(crate) struct ResponseParser {
     /// Where the line that is being read starts in what was read of the reply
     line_start: usize,
     code: Option<Code>,
-    message: Vec<String>,
+    // Clear parsed text if a supplied reply fails before it can move to the caller.
+    message: zeroize::Zeroizing<Vec<String>>,
 }
 
 impl ResponseParser {
@@ -386,7 +387,7 @@ impl ResponseParser {
         self.message.push(text.into());
         Ok(last.then(|| Response {
             code,
-            message: mem::take(&mut self.message),
+            message: mem::take(&mut *self.message),
         }))
     }
 }

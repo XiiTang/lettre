@@ -695,8 +695,8 @@ mod failure_tests {
                 "SMTP response exceeds its limit",
             ),
             (
-                b"250-first\r\n".to_vec(),
-                b"250-first\r\n".to_vec(),
+                b"334-YXV0aA==\r\n".to_vec(),
+                b"334-YXV0aA==\r\n".to_vec(),
                 true,
                 "Incomplete SMTP response",
             ),
