@@ -119,3 +119,28 @@ Upstream read_reply returns one unparsed response error for EOF, a cut line, mal
 The rule is that a reliable stream ending before required input completes reports a receive cut. The check point is AsyncSmtpConnection::read_reply. Boundless converts its typed native evidence through network::failure and keeps existing answer and end selection. The regression is protocols::smtp::tests::a_cut_reply_ends_the_connection_and_an_oversized_line_is_malformed. These tests are run with the Boundless integration change for #836.
 
 Upstream submission is deferred under the owner's no-GitHub-writes instruction for this batch.
+
+### Public API and upstream comparison
+
+Error::is_response and UnparsedResponse::{bytes,complete} do not identify why
+reply parsing stopped. In particular, EOF after valid multiline continuation
+lines and an invalid complete response share that surface; complete describes
+capture/framing truncation, not transport EOF. ResponseParser is private. A
+Boundless reimplementation of SMTP reply parsing or a comparison with library
+error prose would add another owner instead of recovering a typed fact. The
+reader therefore exposes is_incomplete only when it actually observed EOF.
+
+Injecting UnexpectedEof from a supplied stream is insufficient: read_until would return an I/O failure and discard the zeroized partial reply buffer, losing the existing captured-prefix and authentication-privacy behavior. The parser-owned marker preserves both.
+
+Current upstream read_response/read_response_line also folds EOF and parser
+failure into a response error. This fork's bounded read_reply preserves its own
+line/total limits, parser, zeroization and raw-byte capture. Only observed empty
+or unterminated EOF takes incomplete_response; full bad CRLF, invalid UTF-8,
+malformed lines and limits keep their previous refusal. Authentication bytes
+remain private. Command/pipeline writing, retries and teardown are unchanged.
+
+Regression evidence: at eac00da1370fc88feab34c38ab81d6821facb1c3 on macOS arm64,
+transport::smtp::client::async_connection::failure_tests::an_unread_reply_hands_its_bytes_to_the_caller
+passed. Boundless protocols::smtp::tests::a_cut_reply_ends_the_connection_and_an_oversized_line_is_malformed,
+eof_before_the_auth_reply_keeps_the_cut_and_authentication_private and the BURL
+interrupted-pipeline test passed, including malformed/limit and private-auth controls.
