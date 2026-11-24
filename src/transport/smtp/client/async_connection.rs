@@ -128,8 +128,8 @@ impl AsyncSmtpConnection {
                 .read_until(b'\n', &mut buffer)
                 .await
                 .map_err(error::network)?;
-            if count == 0 {
-                return Err(error::unparsed(buffer, true, "Incomplete SMTP response"));
+            if count == 0 || (count <= limit && !buffer[start..].ends_with(b"\n")) {
+                return Err(error::incomplete_response(buffer));
             }
             if count > limit || !buffer[start..].ends_with(b"\r\n") {
                 return Err(error::unparsed(
@@ -697,10 +697,10 @@ mod failure_tests {
             (
                 b"334-YXV0aA==\r\n".to_vec(),
                 b"334-YXV0aA==\r\n".to_vec(),
-                true,
+                false,
                 "Incomplete SMTP response",
             ),
-            (vec![], vec![], true, "Incomplete SMTP response"),
+            (vec![], vec![], false, "Incomplete SMTP response"),
             (
                 long.clone(),
                 long[..1001].to_vec(),
@@ -716,8 +716,8 @@ mod failure_tests {
             (
                 b"220-ok\r\n33".to_vec(),
                 b"220-ok\r\n33".to_vec(),
-                true,
-                "SMTP response exceeds limits or lacks CRLF",
+                false,
+                "Incomplete SMTP response",
             ),
             (
                 b"250 caf\xff\r\n".to_vec(),

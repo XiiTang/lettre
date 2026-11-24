@@ -15,6 +15,7 @@ pub struct UnparsedResponse {
     bytes: zeroize::Zeroizing<Vec<u8>>,
     complete: bool,
     reason: &'static str,
+    incomplete: bool,
 }
 impl UnparsedResponse {
     /// The bytes read for the failing reply.
@@ -24,6 +25,11 @@ impl UnparsedResponse {
     /// Whether the reply was read without truncation at a framing limit.
     pub fn complete(&self) -> bool {
         self.complete
+    }
+
+    /// The peer ended input before the required reply was complete.
+    pub fn is_incomplete(&self) -> bool {
+        self.incomplete
     }
 }
 impl fmt::Display for UnparsedResponse {
@@ -52,6 +58,19 @@ pub(crate) fn unparsed(
             bytes,
             complete,
             reason,
+            incomplete: false,
+        }),
+    )
+}
+
+pub(crate) fn incomplete_response(bytes: zeroize::Zeroizing<Vec<u8>>) -> Error {
+    Error::new(
+        Kind::Response,
+        Some(UnparsedResponse {
+            bytes,
+            complete: false,
+            reason: "Incomplete SMTP response",
+            incomplete: true,
         }),
     )
 }

@@ -111,3 +111,11 @@ and `DataEncoder` became private to `write_data`.
 2026-11-21: v0.11.24 supplies textless final replies, the DATA terminator,
 the high-level bounded reply reader and the certificate dependency versions
 previously carried for RUSTSEC-2026-0382 and RUSTSEC-2026-0383.
+
+## Typed receive EOF for unfinished input
+
+Upstream read_reply returns one unparsed response error for EOF, a cut line, malformed CRLF, parsing and framing limits. The patch retains a typed incomplete marker and the same zeroized response bytes at observed EOF, including a multiline continuation. Full lines with bad CRLF, UTF-8/parser errors and limits keep their existing paths. No command retry or teardown behavior changes.
+
+The rule is that a reliable stream ending before required input completes reports a receive cut. The check point is AsyncSmtpConnection::read_reply. Boundless converts its typed native evidence through network::failure and keeps existing answer and end selection. The regression is protocols::smtp::tests::a_cut_reply_ends_the_connection_and_an_oversized_line_is_malformed. These tests are run with the Boundless integration change for #836.
+
+Upstream submission is deferred under the owner's no-GitHub-writes instruction for this batch.
