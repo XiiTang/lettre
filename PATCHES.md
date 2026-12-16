@@ -144,3 +144,14 @@ transport::smtp::client::async_connection::failure_tests::an_unread_reply_hands_
 passed. Boundless protocols::smtp::tests::a_cut_reply_ends_the_connection_and_an_oversized_line_is_malformed,
 eof_before_the_auth_reply_keeps_the_cut_and_authentication_private and the BURL
 interrupted-pipeline test passed, including malformed/limit and private-auth controls.
+
+### Text line prefixes
+
+Boundless SMTP `Chunks::next` checks a copy of `BodyValidator` before writing
+each BDAT. RFC 5321 §4.5.3.1.6 counts CRLF in the 1,000 bytes. Reject the
+999th content byte immediately, while the chunk can still be withheld.
+Upstream through v0.11.26 has no incremental validator for supplied chunks.
+The existing client error and retirement apply earlier. DATA still uses
+the same validator. No I/O or cancellation path changes.
+`text_prefix_must_fit_with_its_terminator` checks rejection across chunks,
+retirement and a split CRLF at the limit.

@@ -164,7 +164,13 @@ impl BodyValidator {
                 ));
             }
             self.line += 1;
-            if self.line > 1000 {
+            // Even a nonfinal chunk must leave room to finish this line.
+            let remaining = match byte {
+                b'\n' => 0,
+                b'\r' => 1,
+                _ => 2,
+            };
+            if self.line + remaining > 1000 {
                 return Err(error::client("SMTP DATA line exceeds 1000 bytes"));
             }
             if byte == b'\n' {
@@ -226,6 +232,18 @@ pub(super) fn escape_crlf(string: &str) -> String {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn text_prefix_must_fit_with_its_terminator() {
+        let mut body = BodyValidator::new(None, false);
+        body.validate(&[b'a'; 998]).unwrap();
+        let mut overlong = body;
+        assert!(overlong.validate(b"a").is_err());
+        assert!(overlong.validate(b"\r\n").is_err());
+        body.validate(b"\r").unwrap();
+        body.validate(b"\n").unwrap();
+        body.finish().unwrap();
+    }
 
     #[test]
     fn test_codec() {
