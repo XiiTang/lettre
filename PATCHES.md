@@ -155,3 +155,16 @@ The existing client error and retirement apply earlier. DATA still uses
 the same validator. No I/O or cancellation path changes.
 `text_prefix_must_fit_with_its_terminator` checks rejection across chunks,
 retirement and a split CRLF at the limit.
+
+### Private AUTH challenge lines
+
+Boundless SMTP `authenticate` supplies its encoded SASL allowance through
+`wire` for a challenge (RFC 4954 §4). Upstream through v0.11.26 has no
+bounded reply-fact interface for this path. Read four bytes before selecting
+a larger first-line limit for `334 `. Keep the total bound, zeroization,
+ordinary replies, multiline replies and pipeline reads unchanged. A valid
+long challenge now reaches the mechanism. Overruns still return the same
+unparsed-response error. EOF, I/O errors, cancellation, close, timeout and
+retry behavior are unchanged.
+`only_a_private_single_line_challenge_gets_the_larger_limit` checks an exact
+fit, an overrun and the ordinary, multiline and rejection cases.

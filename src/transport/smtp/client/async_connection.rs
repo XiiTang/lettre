@@ -106,16 +106,23 @@ impl AsyncSmtpConnection {
     /// The bytes it was read from are zeroed; the caller must keep
     /// authentication responses on its private path.
     pub async fn read_response_fact(&mut self) -> Result<Response, Error> {
-        Self::read_reply(&mut self.stream).await
+        Self::read_reply(&mut self.stream, 0).await
+    }
+
+    /// Read a private AUTH reply, allowing up to `encoded` challenge bytes
+    /// on a single 334 line. The total response limit still applies.
+    pub async fn read_auth_response_fact(&mut self, encoded: usize) -> Result<Response, Error> {
+        Self::read_reply(&mut self.stream, encoded).await
     }
     async fn read_reply<R: futures_io::AsyncBufRead + Unpin>(
         reader: &mut R,
+        encoded: usize,
     ) -> Result<Response, Error> {
         let mut buffer = zeroize::Zeroizing::new(Vec::with_capacity(512));
         let mut parser = ResponseParser::default();
         loop {
             let start = buffer.len();
-            let limit = MAX_RESPONSE_LINE_BYTES.min(MAX_RESPONSE_BYTES.saturating_sub(start));
+            let mut limit = MAX_RESPONSE_LINE_BYTES.min(MAX_RESPONSE_BYTES.saturating_sub(start));
             if limit == 0 {
                 return Err(error::unparsed(
                     buffer,
@@ -123,11 +130,24 @@ impl AsyncSmtpConnection {
                     "SMTP response exceeds its limit",
                 ));
             }
-            let count = (&mut *reader)
-                .take((limit + 1) as u64)
-                .read_until(b'\n', &mut buffer)
-                .await
-                .map_err(error::network)?;
+            if start == 0 && encoded != 0 {
+                (&mut *reader)
+                    .take(4)
+                    .read_until(b'\n', &mut buffer)
+                    .await
+                    .map_err(error::network)?;
+                if buffer.as_slice() == b"334 " {
+                    limit = encoded.saturating_add(6).clamp(limit, MAX_RESPONSE_BYTES);
+                }
+            }
+            if !buffer[start..].ends_with(b"\n") {
+                (&mut *reader)
+                    .take((limit + 1 - (buffer.len() - start)) as u64)
+                    .read_until(b'\n', &mut buffer)
+                    .await
+                    .map_err(error::network)?;
+            }
+            let count = buffer.len() - start;
             if count == 0 || (count <= limit && !buffer[start..].ends_with(b"\n")) {
                 return Err(error::incomplete_response(buffer));
             }
@@ -181,7 +201,7 @@ impl AsyncSmtpConnection {
         };
         let reader = async {
             for index in 0..commands.len() {
-                if !response(Self::read_reply(&mut read).await?) {
+                if !response(Self::read_reply(&mut read, 0).await?) {
                     return Ok::<_, Error>((index + 1, true));
                 }
             }
@@ -682,6 +702,24 @@ mod failure_tests {
     use super::*;
     use tokio1_crate as tokio;
     #[tokio::test]
+    async fn only_a_private_single_line_challenge_gets_the_larger_limit() {
+        for (prefix, encoded, valid) in [
+            ("334 ", 1200, true),
+            ("334 ", 1199, false),
+            ("334 ", 0, false),
+            ("334-", 1200, false),
+            ("334-first\r\n334 ", 1200, false),
+            ("535 ", 1200, false),
+        ] {
+            let bytes = format!("{prefix}{}\r\n", "A".repeat(1200));
+            let mut reader =
+                BufReader::with_capacity(1, futures_util::io::Cursor::new(bytes.into_bytes()));
+            let reply = AsyncSmtpConnection::read_reply(&mut reader, encoded).await;
+            assert_eq!(reply.is_ok(), valid, "{prefix:?} {encoded}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_unread_reply_hands_its_bytes_to_the_caller() {
         let total = [b"250-".as_slice(), &vec![b'a'; 994], b"\r\n"]
             .concat()
@@ -734,7 +772,7 @@ mod failure_tests {
         ];
         for (input, bytes, complete, reason) in cases {
             let mut reader = BufReader::with_capacity(1, futures_util::io::Cursor::new(input));
-            let error = AsyncSmtpConnection::read_reply(&mut reader)
+            let error = AsyncSmtpConnection::read_reply(&mut reader, 0)
                 .await
                 .unwrap_err();
             let unread = error.unparsed_response().unwrap();
