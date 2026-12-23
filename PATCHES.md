@@ -29,7 +29,11 @@ Fork test: `rejected_reply_is_data_and_handoff_preserves_next_bytes`. Boundless:
 uses the status and lines in `src/protocols/smtp/wire.rs` for its result and
 record. Its reader retains the 1000-byte line limit, CRLF requirement and
 100,000-byte total limit. A framing or parse failure returns the bytes already
-read in a zeroized `UnparsedResponse` with a static diagnostic. I/O errors
+read in a zeroized `UnparsedResponse` with a static diagnostic. The lookahead
+byte can be the final LF. A 1001-byte line then fails the length check with
+a complete capture, while a longer line leaves a prefix of the same length.
+`reply_lookahead_can_capture_the_final_lf` checks both and a valid 1000-byte
+line. I/O errors
 still return a network error. The incremental parser holds copied continuation
 text while the reply is incomplete. It clears those copies on failure or
 cancellation, including partial AUTH replies. `Response::into_parts` moves

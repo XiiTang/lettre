@@ -148,13 +148,14 @@ impl AsyncSmtpConnection {
                     .map_err(error::network)?;
             }
             let count = buffer.len() - start;
-            if count == 0 || (count <= limit && !buffer[start..].ends_with(b"\n")) {
+            let complete = buffer[start..].ends_with(b"\n");
+            if count <= limit && !complete {
                 return Err(error::incomplete_response(buffer));
             }
             if count > limit || !buffer[start..].ends_with(b"\r\n") {
                 return Err(error::unparsed(
                     buffer,
-                    count <= limit,
+                    complete,
                     "SMTP response exceeds limits or lacks CRLF",
                 ));
             }
@@ -716,6 +717,28 @@ mod failure_tests {
                 BufReader::with_capacity(1, futures_util::io::Cursor::new(bytes.into_bytes()));
             let reply = AsyncSmtpConnection::read_reply(&mut reader, encoded).await;
             assert_eq!(reply.is_ok(), valid, "{prefix:?} {encoded}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_lookahead_can_capture_the_final_lf() {
+        for letters in [994, 995, 996] {
+            let bytes = format!("250 {}\r\n", "a".repeat(letters)).into_bytes();
+            let mut reader =
+                BufReader::with_capacity(1, futures_util::io::Cursor::new(bytes.clone()));
+            let result = AsyncSmtpConnection::read_reply(&mut reader, 0).await;
+            if letters == 994 {
+                result.unwrap();
+                continue;
+            }
+            let error = result.unwrap_err();
+            let unread = error.unparsed_response().unwrap();
+            assert_eq!(unread.bytes(), &bytes[..1001]);
+            assert_eq!(unread.complete(), letters == 995);
+            assert_eq!(
+                unread.to_string(),
+                "SMTP response exceeds limits or lacks CRLF"
+            );
         }
     }
 
