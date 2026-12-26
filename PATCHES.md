@@ -27,12 +27,12 @@ Fork test: `rejected_reply_is_data_and_handoff_preserves_next_bytes`. Boundless:
 
 `read_response_fact` returns the parsed reply at every SMTP status. Boundless
 uses the status and lines in `src/protocols/smtp/wire.rs` for its result and
-record. Its reader retains the 1000-byte line limit, CRLF requirement and
+record. Its reader uses the upstream v0.11.24 total alone for ordinary lines, including long Microsoft 365 replies (lettre/lettre#1168). It retains the CRLF requirement and
 100,000-byte total limit. A framing or parse failure returns the bytes already
 read in a zeroized `UnparsedResponse` with a static diagnostic. The lookahead
-byte can be the final LF. A 1001-byte line then fails the length check with
+byte can be the final LF. A 100,001-byte line then fails the length check with
 a complete capture, while a longer line leaves a prefix of the same length.
-`reply_lookahead_can_capture_the_final_lf` checks both and a valid 1000-byte
+`reply_lookahead_can_capture_the_final_lf` checks both and a valid 100,000-byte
 line. I/O errors
 still return a network error. The incremental parser holds copied continuation
 text while the reply is incomplete. It clears those copies on failure or
@@ -138,7 +138,7 @@ Injecting UnexpectedEof from a supplied stream is insufficient: read_until would
 
 Current upstream read_response/read_response_line also folds EOF and parser
 failure into a response error. This fork's bounded read_reply preserves its own
-line/total limits, parser, zeroization and raw-byte capture. Only observed empty
+total limit, parser, zeroization and raw-byte capture. Only observed empty
 or unterminated EOF takes incomplete_response; full bad CRLF, invalid UTF-8,
 malformed lines and limits keep their previous refusal. Authentication bytes
 remain private. Command/pipeline writing, retries and teardown are unchanged.
@@ -165,10 +165,10 @@ retirement and a split CRLF at the limit.
 Boundless SMTP `authenticate` supplies its encoded SASL allowance through
 `wire` for a challenge (RFC 4954 §4). Upstream through v0.11.26 has no
 bounded reply-fact interface for this path. Read four bytes before selecting
-a larger first-line limit for `334 `. Keep the total bound, zeroization,
+a narrower token limit for `334 `. Keep the total bound, zeroization,
 ordinary replies, multiline replies and pipeline reads unchanged. A valid
 long challenge now reaches the mechanism. Overruns still return the same
 unparsed-response error. EOF, I/O errors, cancellation, close, timeout and
 retry behavior are unchanged.
-`only_a_private_single_line_challenge_gets_the_larger_limit` checks an exact
+`only_a_private_single_line_challenge_has_a_token_limit` checks an exact
 fit, an overrun and the ordinary, multiline and rejection cases.

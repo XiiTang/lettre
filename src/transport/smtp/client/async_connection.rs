@@ -20,9 +20,6 @@ use crate::{
     },
 };
 
-/// Single-line cap for replies on a supplied transport.
-const MAX_RESPONSE_LINE_BYTES: usize = 1000;
-
 macro_rules! try_smtp (
     ($err: expr, $client: ident) => ({
         match $err {
@@ -122,7 +119,7 @@ impl AsyncSmtpConnection {
         let mut parser = ResponseParser::default();
         loop {
             let start = buffer.len();
-            let mut limit = MAX_RESPONSE_LINE_BYTES.min(MAX_RESPONSE_BYTES.saturating_sub(start));
+            let mut limit = MAX_RESPONSE_BYTES - start;
             if limit == 0 {
                 return Err(error::unparsed(
                     buffer,
@@ -137,7 +134,7 @@ impl AsyncSmtpConnection {
                     .await
                     .map_err(error::network)?;
                 if buffer.as_slice() == b"334 " {
-                    limit = encoded.saturating_add(6).clamp(limit, MAX_RESPONSE_BYTES);
+                    limit = encoded.saturating_add(6).min(limit);
                 }
             }
             if !buffer[start..].ends_with(b"\n") {
@@ -703,14 +700,14 @@ mod failure_tests {
     use super::*;
     use tokio1_crate as tokio;
     #[tokio::test]
-    async fn only_a_private_single_line_challenge_gets_the_larger_limit() {
+    async fn only_a_private_single_line_challenge_has_a_token_limit() {
         for (prefix, encoded, valid) in [
             ("334 ", 1200, true),
             ("334 ", 1199, false),
-            ("334 ", 0, false),
+            ("334 ", 0, true),
             ("334-", 1200, false),
-            ("334-first\r\n334 ", 1200, false),
-            ("535 ", 1200, false),
+            ("334-first\r\n334 ", 1200, true),
+            ("535 ", 1200, true),
         ] {
             let bytes = format!("{prefix}{}\r\n", "A".repeat(1200));
             let mut reader =
@@ -722,19 +719,19 @@ mod failure_tests {
 
     #[tokio::test]
     async fn reply_lookahead_can_capture_the_final_lf() {
-        for letters in [994, 995, 996] {
+        for letters in [995, 99_994, 99_995, 99_996] {
             let bytes = format!("250 {}\r\n", "a".repeat(letters)).into_bytes();
             let mut reader =
                 BufReader::with_capacity(1, futures_util::io::Cursor::new(bytes.clone()));
             let result = AsyncSmtpConnection::read_reply(&mut reader, 0).await;
-            if letters == 994 {
+            if letters <= 99_994 {
                 result.unwrap();
                 continue;
             }
             let error = result.unwrap_err();
             let unread = error.unparsed_response().unwrap();
-            assert_eq!(unread.bytes(), &bytes[..1001]);
-            assert_eq!(unread.complete(), letters == 995);
+            assert_eq!(unread.bytes(), &bytes[..100_001]);
+            assert_eq!(unread.complete(), letters == 99_995);
             assert_eq!(
                 unread.to_string(),
                 "SMTP response exceeds limits or lacks CRLF"
@@ -747,7 +744,7 @@ mod failure_tests {
         let total = [b"250-".as_slice(), &vec![b'a'; 994], b"\r\n"]
             .concat()
             .repeat(100);
-        let long = [b"250 ".as_slice(), &vec![b'a'; 1100], b"\r\n"].concat();
+        let long = [b"250 ".as_slice(), &vec![b'a'; 100_000], b"\r\n"].concat();
         let cases = [
             (
                 [total.as_slice(), b"250 more\r\n"].concat(),
@@ -764,7 +761,7 @@ mod failure_tests {
             (vec![], vec![], false, "Incomplete SMTP response"),
             (
                 long.clone(),
-                long[..1001].to_vec(),
+                long[..100_001].to_vec(),
                 false,
                 "SMTP response exceeds limits or lacks CRLF",
             ),
