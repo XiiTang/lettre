@@ -193,6 +193,7 @@ impl Response {
     }
 
     /// Server response string (array of lines)
+    /// Invalid UTF-8 in server replies is displayed with replacement characters.
     pub fn message(&self) -> impl Iterator<Item = &str> {
         self.message.iter().map(String::as_str)
     }
@@ -343,15 +344,18 @@ impl ResponseParser {
     /// was read of the reply so far, up to a `\n`.
     ///
     /// Returns the reply after its last line.
-    pub(crate) fn parse(&mut self, read: &str) -> result::Result<Option<Response>, Error> {
+    pub(crate) fn parse(&mut self, read: &[u8]) -> result::Result<Option<Response>, Error> {
         // Only CRLF ends a line: after a bare `\n` the same line goes on
-        if !read.ends_with("\r\n") {
+        if !read.ends_with(b"\r\n") {
             return Ok(None);
         }
 
         let line = &read[self.line_start..];
         self.line_start = read.len();
-        parse_line(line)
+        // The reply code decides the outcome (RFC 5321 section 4.2).
+        // Replacement characters cannot match a digit or separator.
+        let text = String::from_utf8_lossy(line);
+        parse_line(&text)
             .and_then(|(_, line)| self.push(line))
             .map_err(|e| match e {
                 nom::Err::Error(e) | nom::Err::Failure(e) => error::response(e.to_string()),
@@ -811,7 +815,7 @@ mod test {
         let mut read = String::new();
         for line in lines {
             read.push_str(line);
-            if let Some(response) = parser.parse(&read)? {
+            if let Some(response) = parser.parse(read.as_bytes())? {
                 return Ok(Some(response));
             }
         }
@@ -846,6 +850,22 @@ mod test {
             response.message().collect::<Vec<_>>(),
             vec!["a\n250 b\nc", "d\ne"]
         );
+    }
+
+    #[test]
+    fn non_utf8_text_preserves_reply_boundaries() {
+        let mut parser = ResponseParser::default();
+        assert!(parser.parse(b"250-caf\xe9\r\n").unwrap().is_none());
+        let reply = parser.parse(b"250-caf\xe9\r\n250 queued\r\n").unwrap().unwrap();
+        assert!(reply.has_code(250));
+        assert_eq!(reply.message().collect::<Vec<_>>(), ["caf�", "queued"]);
+
+        let mut parser = ResponseParser::default();
+        assert!(parser.parse(b"250-\xff\r\n").unwrap().is_none());
+        assert!(parser.parse(b"250-\xff\r\n550 no\r\n").is_err());
+        for bad in [b"25\xff text\r\n".as_slice(), b"250\xfftext\r\n"] {
+            assert!(ResponseParser::default().parse(bad).is_err());
+        }
     }
 
     #[test]

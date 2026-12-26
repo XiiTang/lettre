@@ -219,6 +219,13 @@ mod read_response_caps {
     }
 
     #[test]
+    fn non_utf8_reply_text_keeps_the_code() {
+        connect(server(b"220 caf\xe9\r\n".to_vec())).unwrap();
+        let err = connect(server(b"550 refus\xe9\r\n".to_vec())).err().unwrap();
+        assert_eq!(u16::from(err.status().unwrap()), 550);
+    }
+
+    #[test]
     fn long_line_is_accepted() {
         connect(server(long_line())).unwrap();
     }
@@ -252,6 +259,13 @@ mod read_response_caps {
             tokio::time::timeout(Duration::from_secs(5), connect)
                 .await
                 .expect("timed out")
+        }
+
+        #[tokio::test]
+        async fn non_utf8_reply_text_keeps_the_code() {
+            connect(server(b"220 caf\xe9\r\n".to_vec())).await.unwrap();
+            let err = connect(server(b"550 refus\xe9\r\n".to_vec())).await.err().unwrap();
+            assert_eq!(u16::from(err.status().unwrap()), 550);
         }
 
         #[tokio::test]
