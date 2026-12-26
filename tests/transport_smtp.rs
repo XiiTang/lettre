@@ -221,8 +221,8 @@ mod read_response_caps {
     #[test]
     fn non_utf8_reply_text_keeps_the_code() {
         connect(server(b"220 caf\xe9\r\n".to_vec())).unwrap();
-        let err = connect(server(b"550 refus\xe9\r\n".to_vec())).err().unwrap();
-        assert_eq!(u16::from(err.status().unwrap()), 550);
+        let err = connect(server(b"554 refus\xe9\r\n".to_vec())).err().unwrap();
+        assert_eq!(u16::from(err.status().unwrap()), 554);
     }
 
     #[test]
@@ -264,8 +264,8 @@ mod read_response_caps {
         #[tokio::test]
         async fn non_utf8_reply_text_keeps_the_code() {
             connect(server(b"220 caf\xe9\r\n".to_vec())).await.unwrap();
-            let err = connect(server(b"550 refus\xe9\r\n".to_vec())).await.err().unwrap();
-            assert_eq!(u16::from(err.status().unwrap()), 550);
+            let err = connect(server(b"554 refus\xe9\r\n".to_vec())).await.err().unwrap();
+            assert_eq!(u16::from(err.status().unwrap()), 554);
         }
 
         #[tokio::test]
