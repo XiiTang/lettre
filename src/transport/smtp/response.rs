@@ -147,6 +147,9 @@ pub struct Response {
     /// Server response string (optional)
     /// Handle multiline responses
     message: Vec<String>,
+    // Supplied transports can return non-UTF-8 reply text losslessly.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) original: zeroize::Zeroizing<Vec<(usize, Vec<u8>)>>,
 }
 
 impl FromStr for Response {
@@ -160,6 +163,12 @@ impl FromStr for Response {
 }
 
 impl Response {
+    /// Original text of non-UTF-8 lines, indexed from zero, without code or CRLF.
+    /// Available on replies read from a supplied transport.
+    pub fn original_lines(&self) -> &[(usize, Vec<u8>)] {
+        &self.original
+    }
+
     /// Consume a reply without copying its potentially private text.
     pub fn into_parts(self) -> (Code, Vec<String>) {
         (self.code, self.message)
@@ -167,7 +176,7 @@ impl Response {
 
     /// Creates a new `Response`
     pub fn new(code: Code, message: Vec<String>) -> Response {
-        Response { code, message }
+        Response { code, message, original: Default::default() }
     }
 
     /// Tells if the response is positive
@@ -388,6 +397,7 @@ impl ResponseParser {
         Ok(last.then(|| Response {
             code,
             message: mem::take(&mut *self.message),
+            original: Default::default(),
         }))
     }
 }
@@ -510,6 +520,7 @@ mod test {
         assert_eq!(
             raw_response.parse::<Response>().unwrap(),
             Response {
+                original: Default::default(),
                 code: Code {
                     severity: Severity::PositiveCompletion,
                     category: Category::MailSystem,

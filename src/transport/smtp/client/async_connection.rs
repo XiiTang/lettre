@@ -117,6 +117,8 @@ impl AsyncSmtpConnection {
     ) -> Result<Response, Error> {
         let mut buffer = zeroize::Zeroizing::new(Vec::with_capacity(512));
         let mut parser = ResponseParser::default();
+        let mut original = zeroize::Zeroizing::new(Vec::new());
+        let mut index = 0;
         loop {
             let start = buffer.len();
             let mut limit = MAX_RESPONSE_BYTES - start;
@@ -156,15 +158,31 @@ impl AsyncSmtpConnection {
                     "SMTP response exceeds limits or lacks CRLF",
                 ));
             }
-            // Previous lines were already verified as UTF-8.
-            let Ok(line) = std::str::from_utf8(&buffer[start..]) else {
-                return Err(error::unparsed(buffer, true, "SMTP response is not UTF-8"));
+            // Keep framing and the byte budget on the wire input. Lossy
+            // decoding cannot create an ASCII code or separator.
+            let bytes = &buffer[start..];
+            let replacement;
+            let (line, changed) = match std::str::from_utf8(bytes) {
+                Ok(line) => (line, false),
+                Err(_) => {
+                    replacement = zeroize::Zeroizing::new(String::from_utf8_lossy(bytes).into_owned());
+                    (replacement.as_str(), true)
+                }
             };
-            match parser.parse_line(line) {
-                Ok(("", Some(response))) => return Ok(response),
-                Ok(("", None)) => {}
+            let reply = match parser.parse_line(line) {
+                Ok(("", reply)) => reply,
                 _ => return Err(error::unparsed(buffer, true, "Invalid SMTP response")),
+            };
+            // Only a successfully parsed line with text can contain non-ASCII
+            // bytes. Its first four bytes are the code and separator.
+            if changed {
+                original.push((index, bytes[4..bytes.len()-2].to_vec()));
             }
+            if let Some(mut response) = reply {
+                response.original = original;
+                return Ok(response);
+            }
+            index += 1;
         }
     }
 
@@ -740,6 +758,24 @@ mod failure_tests {
     }
 
     #[tokio::test]
+    async fn reply_text_is_independent_of_framing_and_encoding() {
+        let bytes = b"250-first\r\n250 caf\xe9\r\n550 \xff\r\n";
+        let mut reader = futures_util::io::Cursor::new(bytes);
+        let reply = AsyncSmtpConnection::read_reply(&mut reader, 0).await.unwrap();
+        assert_eq!(u16::from(reply.code()), 250);
+        assert_eq!(reply.message().collect::<Vec<_>>(), ["first", "caf�"]);
+        assert_eq!(reply.original_lines(), &[(1, b"caf\xe9".to_vec())]);
+        let reply = AsyncSmtpConnection::read_reply(&mut reader, 0).await.unwrap();
+        assert_eq!(u16::from(reply.code()), 550);
+        assert_eq!(reply.original_lines(), &[(0, vec![255])]);
+        for broken in [b"250-\xff\r\n".as_slice(), b"250-\xff\r\n550 no\r\n", b"250\xff\r\n"] {
+            let mut reader = futures_util::io::Cursor::new(broken);
+            let error = AsyncSmtpConnection::read_reply(&mut reader, 0).await.unwrap_err();
+            assert_eq!(error.unparsed_response().unwrap().bytes(), broken);
+        }
+    }
+
+    #[tokio::test]
     async fn an_unread_reply_hands_its_bytes_to_the_caller() {
         let total = [b"250-".as_slice(), &vec![b'a'; 994], b"\r\n"]
             .concat()
@@ -778,10 +814,10 @@ mod failure_tests {
                 "Incomplete SMTP response",
             ),
             (
-                b"250 caf\xff\r\n".to_vec(),
-                b"250 caf\xff\r\n".to_vec(),
+                b"25\xff caf\xff\r\n".to_vec(),
+                b"25\xff caf\xff\r\n".to_vec(),
                 true,
-                "SMTP response is not UTF-8",
+                "Invalid SMTP response",
             ),
             (
                 b"250-banner\r\n334 c2VjcmV0\r\n".to_vec(),

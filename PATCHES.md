@@ -172,3 +172,25 @@ unparsed-response error. EOF, I/O errors, cancellation, close, timeout and
 retry behavior are unchanged.
 `only_a_private_single_line_challenge_has_a_token_limit` checks an exact
 fit, an overrun and the ordinary, multiline and rejection cases.
+
+### Supplied replies with non-UTF-8 text (Boundless #3190)
+
+The upstream async and blocking readers through v0.11.26 and f0fa9c2
+reject an entire line on a UTF-8 error. The supplied reader inherited
+that behavior. Reporting an accepted DATA as failed can lead to duplicate
+mail. RFC 5321 section 4.2 bases the outcome on the reply code.
+
+Keep the wire limit and CRLF checks on bytes. Feed the same parser a
+replacement-character view and retain the exact text of affected lines
+for Boundless smtp/wire.rs, shared by command, DATA and pipeline reads.
+The parser still checks code syntax, separators, matching codes and the
+last line before any callback. Discarded original bytes and temporary
+replacement strings are zeroized. The AUTH caller keeps its private path.
+
+Only text encoding ceases to be a receive error and reason for retirement.
+Incomplete input, malformed replies, size limits, I/O errors, cancellation,
+timeouts, close, pipeline interruption and retry policy are unchanged.
+See reply_text_is_independent_of_framing_and_encoding, the raw failure and
+lookahead tests and the supplied pipeline tests. Upstream contribution in
+preparation. Recheck on upstream changes and remove this patch when
+upstream provides the fix and lossless reply access.
