@@ -78,25 +78,67 @@ impl AsyncSmtpConnection {
         self.write(bytes).await
     }
 
-    /// Send DATA content from an asynchronous source with a strict byte bound.
+    /// Send DATA content from an asynchronous source with a strict byte bound,
+    /// and read the reply that decides it.
     /// Preserves CRLF input and uses the same transparency codec as `message`.
-    /// Invalid or interrupted input retires the caller's connection; no RSET,
-    /// QUIT, normalization or resubmission is performed here.
-    pub async fn write_data<R: futures_io::AsyncRead + Unpin>(
+    ///
+    /// The reply is read while the content is written: a server may refuse it
+    /// before its end. Writing then stops. `written` runs once everything
+    /// including the terminator was written and flushed, and the returned flag
+    /// says whether it did: a reply without it answers a part of the content.
+    /// After a failed write the reply is still read. The write error is
+    /// returned if the server's side ends without one.
+    ///
+    /// Invalid, interrupted or unfinished content retires the caller's
+    /// connection; no RSET, QUIT, normalization or resubmission is performed here.
+    pub async fn write_data<R, W, F>(
         &mut self,
         mut source: R,
         maximum: usize,
-    ) -> Result<(), Error> {
-        let mut encoder = super::DataEncoder::new(Some(maximum), true);
-        let mut input = [0u8; 8192];
-        loop {
-            let count = source.read(&mut input).await.map_err(error::network)?;
-            if count == 0 {
-                break;
+        written: W,
+    ) -> Result<(Response, bool), Error>
+    where
+        R: futures_io::AsyncRead + Unpin,
+        W: FnOnce() -> F,
+        F: Future<Output = ()>,
+    {
+        let (read, mut write) = (&mut self.stream).split();
+        let mut read = BufReader::with_capacity(1, read);
+        // Only a failed write leaves a reply to wait for.
+        let unwritten = |error| (error::network(error), true);
+        let content = |error| (error, false);
+        let writer = async {
+            let mut encoder = super::DataEncoder::new(Some(maximum), true);
+            let mut input = [0u8; 8192];
+            loop {
+                let count = source
+                    .read(&mut input)
+                    .await
+                    .map_err(|error| content(error::network(error)))?;
+                if count == 0 {
+                    break;
+                }
+                let output = encoder.encode(&input[..count]).map_err(content)?;
+                write.write_all(&output).await.map_err(unwritten)?;
+                write.flush().await.map_err(unwritten)?;
             }
-            self.write(&encoder.encode(&input[..count])?).await?;
+            let end = encoder.finish().map_err(content)?;
+            write.write_all(end).await.map_err(unwritten)?;
+            write.flush().await.map_err(unwritten)
+        };
+        let reader = Self::read_reply(&mut read, 0);
+        futures_util::pin_mut!(writer, reader);
+        match futures_util::future::select(writer, reader).await {
+            futures_util::future::Either::Left((Ok(()), reader)) => {
+                written().await;
+                Ok((reader.await?, true))
+            }
+            futures_util::future::Either::Left((Err((error, true)), reader)) => {
+                reader.await.map(|reply| (reply, false)).map_err(|_| error)
+            }
+            futures_util::future::Either::Left((Err((error, false)), _)) => Err(error),
+            futures_util::future::Either::Right((reply, _)) => Ok((reply?, false)),
         }
-        self.write(encoder.finish()?).await
     }
 
     /// Read one bounded reply without converting remote rejection into an error.
@@ -191,6 +233,9 @@ impl AsyncSmtpConnection {
     /// error. Returning false stops the writer (for example after SMTP 421).
     /// `written` receives each command's index once its line and payload were
     /// written and flushed, in order, and never after a write error.
+    /// After a write error `response` still gets the replies which follow. The
+    /// write error is returned once the server's side ends or all have come,
+    /// unless `response` returned false.
     /// Cancellation drops both borrowed halves; the caller retires the transport.
     pub async fn pipeline<F, W>(
         &mut self,
@@ -225,10 +270,13 @@ impl AsyncSmtpConnection {
         };
         futures_util::pin_mut!(writer, reader);
         match futures_util::future::select(writer, reader).await {
-            futures_util::future::Either::Left((written, reading)) => {
-                written?;
+            futures_util::future::Either::Left((Ok(()), reading)) => {
                 reading.await.map(|(count, _)| count)
             }
+            futures_util::future::Either::Left((Err(error), reading)) => match reading.await {
+                Ok((count, true)) => Ok(count),
+                _ => Err(error),
+            },
             futures_util::future::Either::Right((replies, writing)) => {
                 let (count, stopped) = replies?;
                 if !stopped {

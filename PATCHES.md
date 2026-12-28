@@ -80,14 +80,34 @@ Fork unit tests: `data_encoder_handles_crlf_split_and_terminal_errors`,
 `partial_recipient_rejection_preserves_replies_and_data_is_dot_stuffed`,
 `smtp_input_rejects_command_smuggling_and_data_normalization`.
 
+It also reads the reply that decides the message (Boundless #4028). A server
+may refuse a message before its end and close, or stop reading. Upstream
+`message_iter` writes all of it before it reads, so the refusal is lost with
+the failed write, or the write waits for a server that takes no more.
+`write_data` reads while it writes, as `pipeline` does, and stops at a complete
+reply. It reports the content as sent only once its terminator was written and
+flushed. After a failed write it goes on reading: a dead transport ends the
+read by itself, so no timer is needed, and without a reply the write error is
+returned as upstream does. An end of input or a malformed reply during the body
+is returned at once. The caller's deadline or cancellation still drops the
+exchange and leaves retirement to the caller. No retry or close is added.
+`pipeline` reads on after its write error in the same way.
+Fork tests: `a_reply_during_data_decides_it_and_stops_the_writer`,
+`a_reply_is_read_while_the_server_takes_no_more_data`,
+`pipeline_reports_each_flushed_command_and_none_after_a_write_error`. Boundless:
+`a_refusal_during_the_message_is_the_answer`.
+
 ### Shared body validation
 
-`BodyValidator` checks CRLF framing, NUL, 8-bit use against the envelope, 1000
-byte lines and an optional cumulative byte bound, incrementally and without
+`BodyValidator` checks CRLF framing, NUL, 8-bit use against the envelope
+and an optional cumulative byte bound, incrementally and without
 retaining the body. It is `Copy` so a caller can check a body's end without
 giving up its state. Boundless validates text BDAT with it, with no dot
 transparency and no assumption that chunk boundaries are line boundaries.
-Fork test: `chunked_text_validation_has_no_dot_transparency_or_chunk_boundary_assumptions`.
+It sets no line length, like upstream: RFC 5321 section 4.5.3 lets a client
+try more than 1,000 octets and the server judges (Boundless #3972).
+Fork tests: `chunked_text_validation_has_no_dot_transparency_or_chunk_boundary_assumptions`,
+`a_text_line_has_no_length_limit`.
 Boundless: `text_bdat_uses_shared_validation_without_dot_stuffing`.
 
 ### No written bytes in tracing
@@ -148,17 +168,6 @@ transport::smtp::client::async_connection::failure_tests::an_unread_reply_hands_
 passed. Boundless protocols::smtp::tests::a_cut_reply_ends_the_connection_and_an_oversized_line_is_malformed,
 eof_before_the_auth_reply_keeps_the_cut_and_authentication_private and the BURL
 interrupted-pipeline test passed, including malformed/limit and private-auth controls.
-
-### Text line prefixes
-
-Boundless SMTP `Chunks::next` checks a copy of `BodyValidator` before writing
-each BDAT. RFC 5321 §4.5.3.1.6 counts CRLF in the 1,000 bytes. Reject the
-999th content byte immediately, while the chunk can still be withheld.
-Upstream through v0.11.26 has no incremental validator for supplied chunks.
-The existing client error and retirement apply earlier. DATA still uses
-the same validator. No I/O or cancellation path changes.
-`text_prefix_must_fit_with_its_terminator` checks rejection across chunks,
-retirement and a split CRLF at the limit.
 
 ### Private AUTH challenge lines
 

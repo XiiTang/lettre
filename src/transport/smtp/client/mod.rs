@@ -124,7 +124,6 @@ enum CodecStatus {
 pub struct BodyValidator {
     maximum: Option<usize>,
     total: usize,
-    line: usize,
     previous: Option<u8>,
     allow_eight_bit: bool,
     failed: bool,
@@ -135,7 +134,6 @@ impl BodyValidator {
         Self {
             maximum,
             total: 0,
-            line: 0,
             previous: None,
             allow_eight_bit,
             failed: false,
@@ -162,19 +160,6 @@ impl BodyValidator {
                 return Err(error::client(
                     "SMTP DATA violates the envelope or CRLF framing",
                 ));
-            }
-            self.line += 1;
-            // Even a nonfinal chunk must leave room to finish this line.
-            let remaining = match byte {
-                b'\n' => 0,
-                b'\r' => 1,
-                _ => 2,
-            };
-            if self.line + remaining > 1000 {
-                return Err(error::client("SMTP DATA line exceeds 1000 bytes"));
-            }
-            if byte == b'\n' {
-                self.line = 0;
             }
             self.previous = Some(byte);
         }
@@ -234,12 +219,10 @@ mod test {
     use super::*;
 
     #[test]
-    fn text_prefix_must_fit_with_its_terminator() {
+    fn a_text_line_has_no_length_limit() {
         let mut body = BodyValidator::new(None, false);
         body.validate(&[b'a'; 998]).unwrap();
-        let mut overlong = body;
-        assert!(overlong.validate(b"a").is_err());
-        assert!(overlong.validate(b"\r\n").is_err());
+        body.validate(&[b'a'; 5000]).unwrap();
         body.validate(b"\r").unwrap();
         body.validate(b"\n").unwrap();
         body.finish().unwrap();
