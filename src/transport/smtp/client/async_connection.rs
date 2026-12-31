@@ -49,6 +49,246 @@ pub struct AsyncSmtpConnection {
 }
 
 impl AsyncSmtpConnection {
+    /// Adopt a transport without greeting, EHLO, authentication or implicit close.
+    /// The owner explicitly drives negotiation and may use its own TLS provider.
+    #[cfg(feature = "tokio1")]
+    pub fn from_transport(stream: Box<dyn AsyncTokioStream>) -> Self {
+        #[allow(deprecated)]
+        let stream = AsyncNetworkStream::use_existing_tokio1(stream);
+        Self {
+            stream: BufReader::with_capacity(1, stream),
+            panic: false,
+            server_info: ServerInfo::default(),
+            allow_partial_recipients: false,
+        }
+    }
+
+    /// Return a caller-supplied transport after a completed STARTTLS response.
+    /// Buffered plaintext cannot be discarded at a security boundary.
+    #[cfg(feature = "tokio1")]
+    pub fn into_transport(self) -> Result<Box<dyn AsyncTokioStream>, Error> {
+        if !self.stream.buffer().is_empty() {
+            return Err(error::response("Unread plaintext at transport handoff"));
+        }
+        self.stream.into_inner().into_existing_tokio1()
+    }
+
+    /// Write an already validated command/chunk without reading a reply.
+    /// This supports explicit pipelining, BDAT and private SASL exchanges.
+    /// No command, payload or credential bytes are logged.
+    pub async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.write(bytes).await
+    }
+
+    /// Send DATA content from an asynchronous source with a strict byte bound,
+    /// and read the reply that decides it.
+    /// Preserves CRLF input and uses the same transparency codec as `message`.
+    ///
+    /// The reply is read while the content is written: a server may refuse it
+    /// before its end. Writing then stops. `written` runs once everything
+    /// including the terminator was written and flushed, and the returned flag
+    /// says whether it did: a reply without it answers a part of the content.
+    /// After a failed write the reply is still read. The write error is
+    /// returned if the server's side ends without one.
+    ///
+    /// Invalid, interrupted or unfinished content retires the caller's
+    /// connection; no RSET, QUIT, normalization or resubmission is performed here.
+    pub async fn write_data<R, W, F>(
+        &mut self,
+        mut source: R,
+        maximum: usize,
+        written: W,
+    ) -> Result<(Response, bool), Error>
+    where
+        R: futures_io::AsyncRead + Unpin,
+        W: FnOnce() -> F,
+        F: Future<Output = ()>,
+    {
+        let (read, mut write) = (&mut self.stream).split();
+        let mut read = BufReader::with_capacity(1, read);
+        // Only a failed write leaves a reply to wait for.
+        let unwritten = |error| (error::network(error), true);
+        let content = |error| (error, false);
+        let writer = async {
+            let mut encoder = super::DataEncoder::new(Some(maximum), true);
+            let mut input = [0u8; 8192];
+            loop {
+                let count = source
+                    .read(&mut input)
+                    .await
+                    .map_err(|error| content(error::network(error)))?;
+                if count == 0 {
+                    break;
+                }
+                let output = encoder.encode(&input[..count]).map_err(content)?;
+                write.write_all(&output).await.map_err(unwritten)?;
+                write.flush().await.map_err(unwritten)?;
+            }
+            let end = encoder.finish().map_err(content)?;
+            write.write_all(end).await.map_err(unwritten)?;
+            write.flush().await.map_err(unwritten)
+        };
+        let reader = Self::read_reply(&mut read, 0);
+        futures_util::pin_mut!(writer, reader);
+        match futures_util::future::select(writer, reader).await {
+            futures_util::future::Either::Left((Ok(()), reader)) => {
+                written().await;
+                Ok((reader.await?, true))
+            }
+            futures_util::future::Either::Left((Err((error, true)), reader)) => {
+                reader.await.map(|reply| (reply, false)).map_err(|_| error)
+            }
+            futures_util::future::Either::Left((Err((error, false)), _)) => Err(error),
+            futures_util::future::Either::Right((reply, _)) => Ok((reply?, false)),
+        }
+    }
+
+    /// Read one bounded reply without converting remote rejection into an error.
+    /// The bytes it was read from are zeroed; the caller must keep
+    /// authentication responses on its private path.
+    pub async fn read_response_fact(&mut self) -> Result<Response, Error> {
+        Self::read_reply(&mut self.stream, 0).await
+    }
+
+    /// Read a private AUTH reply, allowing up to `encoded` challenge bytes
+    /// on a single 334 line. The total response limit still applies.
+    pub async fn read_auth_response_fact(&mut self, encoded: usize) -> Result<Response, Error> {
+        Self::read_reply(&mut self.stream, encoded).await
+    }
+    async fn read_reply<R: futures_io::AsyncBufRead + Unpin>(
+        reader: &mut R,
+        encoded: usize,
+    ) -> Result<Response, Error> {
+        let mut buffer = zeroize::Zeroizing::new(Vec::with_capacity(512));
+        let mut parser = ResponseParser::default();
+        let mut original = zeroize::Zeroizing::new(Vec::new());
+        let mut index = 0;
+        loop {
+            let start = buffer.len();
+            let mut limit = MAX_RESPONSE_BYTES - start;
+            if limit == 0 {
+                return Err(error::unparsed(
+                    buffer,
+                    false,
+                    "SMTP response exceeds its limit",
+                ));
+            }
+            if start == 0 && encoded != 0 {
+                (&mut *reader)
+                    .take(4)
+                    .read_until(b'\n', &mut buffer)
+                    .await
+                    .map_err(error::network)?;
+                if buffer.as_slice() == b"334 " {
+                    limit = encoded.saturating_add(6).min(limit);
+                }
+            }
+            if !buffer[start..].ends_with(b"\n") {
+                (&mut *reader)
+                    .take((limit + 1 - (buffer.len() - start)) as u64)
+                    .read_until(b'\n', &mut buffer)
+                    .await
+                    .map_err(error::network)?;
+            }
+            let count = buffer.len() - start;
+            let complete = buffer[start..].ends_with(b"\n");
+            if count <= limit && !complete {
+                return Err(error::incomplete_response(buffer));
+            }
+            if count > limit || !buffer[start..].ends_with(b"\r\n") {
+                return Err(error::unparsed(
+                    buffer,
+                    complete,
+                    "SMTP response exceeds limits or lacks CRLF",
+                ));
+            }
+            // Keep framing and the byte budget on the wire input. Lossy
+            // decoding cannot create an ASCII code or separator.
+            let bytes = &buffer[start..];
+            let replacement;
+            let (line, changed) = match std::str::from_utf8(bytes) {
+                Ok(line) => (line, false),
+                Err(_) => {
+                    replacement = zeroize::Zeroizing::new(String::from_utf8_lossy(bytes).into_owned());
+                    (replacement.as_str(), true)
+                }
+            };
+            let reply = match parser.parse_line(line) {
+                Ok(("", reply)) => reply,
+                _ => return Err(error::unparsed(buffer, true, "Invalid SMTP response")),
+            };
+            // Only a successfully parsed line with text can contain non-ASCII
+            // bytes. Its first four bytes are the code and separator.
+            if changed {
+                original.push((index, bytes[4..bytes.len()-2].to_vec()));
+            }
+            if let Some(mut response) = reply {
+                response.original = original;
+                return Ok(response);
+            }
+            index += 1;
+        }
+    }
+
+    /// Drive pipeline writing and ordered reply parsing together. The callback
+    /// sees each validated reply immediately, including replies before an I/O
+    /// error. Returning false stops the writer (for example after SMTP 421).
+    /// `written` receives each command's index once its line and payload were
+    /// written and flushed, in order, and never after a write error.
+    /// After a write error `response` still gets the replies which follow. The
+    /// write error is returned once the server's side ends or all have come,
+    /// unless `response` returned false.
+    /// Cancellation drops both borrowed halves; the caller retires the transport.
+    pub async fn pipeline<F, W>(
+        &mut self,
+        commands: &[(&[u8], Option<&[u8]>)],
+        mut response: F,
+        mut written: W,
+    ) -> Result<usize, Error>
+    where
+        F: FnMut(Response) -> bool,
+        W: FnMut(usize),
+    {
+        let (read, mut write) = (&mut self.stream).split();
+        let mut read = BufReader::with_capacity(1, read);
+        let writer = async {
+            for (index, (line, payload)) in commands.iter().enumerate() {
+                write.write_all(line).await.map_err(error::network)?;
+                if let Some(payload) = payload {
+                    write.write_all(payload).await.map_err(error::network)?;
+                }
+                write.flush().await.map_err(error::network)?;
+                written(index);
+            }
+            Ok::<(), Error>(())
+        };
+        let reader = async {
+            for index in 0..commands.len() {
+                if !response(Self::read_reply(&mut read, 0).await?) {
+                    return Ok::<_, Error>((index + 1, true));
+                }
+            }
+            Ok((commands.len(), false))
+        };
+        futures_util::pin_mut!(writer, reader);
+        match futures_util::future::select(writer, reader).await {
+            futures_util::future::Either::Left((Ok(()), reading)) => {
+                reading.await.map(|(count, _)| count)
+            }
+            futures_util::future::Either::Left((Err(error), reading)) => match reading.await {
+                Ok((count, true)) => Ok(count),
+                _ => Err(error),
+            },
+            futures_util::future::Either::Right((replies, writing)) => {
+                let (count, stopped) = replies?;
+                if !stopped {
+                    writing.await?;
+                }
+                Ok(count)
+            }
+        }
+    }
+
     /// Get information about the server
     pub fn server_info(&self) -> &ServerInfo {
         &self.server_info
@@ -433,7 +673,7 @@ impl AsyncSmtpConnection {
             .map_err(error::network)?;
 
         #[cfg(feature = "tracing")]
-        tracing::debug!("Wrote: {}", escape_crlf(&String::from_utf8_lossy(string)));
+        tracing::debug!(bytes = string.len(), "SMTP write completed");
         Ok(())
     }
 
@@ -527,5 +767,139 @@ impl AsyncSmtpConnection {
     #[cfg_attr(docsrs, doc(cfg(any(feature = "rustls", feature = "boring-tls"))))]
     pub fn certificate_chain(&self) -> Result<Vec<Vec<u8>>, Error> {
         self.stream.get_ref().certificate_chain()
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    use tokio1_crate as tokio;
+    #[tokio::test]
+    async fn only_a_private_single_line_challenge_has_a_token_limit() {
+        for (prefix, encoded, valid) in [
+            ("334 ", 1200, true),
+            ("334 ", 1199, false),
+            ("334 ", 0, true),
+            ("334-", 1200, false),
+            ("334-first\r\n334 ", 1200, true),
+            ("535 ", 1200, true),
+        ] {
+            let bytes = format!("{prefix}{}\r\n", "A".repeat(1200));
+            let mut reader =
+                BufReader::with_capacity(1, futures_util::io::Cursor::new(bytes.into_bytes()));
+            let reply = AsyncSmtpConnection::read_reply(&mut reader, encoded).await;
+            assert_eq!(reply.is_ok(), valid, "{prefix:?} {encoded}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_lookahead_can_capture_the_final_lf() {
+        for letters in [995, 99_994, 99_995, 99_996] {
+            let bytes = format!("250 {}\r\n", "a".repeat(letters)).into_bytes();
+            let mut reader =
+                BufReader::with_capacity(1, futures_util::io::Cursor::new(bytes.clone()));
+            let result = AsyncSmtpConnection::read_reply(&mut reader, 0).await;
+            if letters <= 99_994 {
+                result.unwrap();
+                continue;
+            }
+            let error = result.unwrap_err();
+            let unread = error.unparsed_response().unwrap();
+            assert_eq!(unread.bytes(), &bytes[..100_001]);
+            assert_eq!(unread.complete(), letters == 99_995);
+            assert_eq!(
+                unread.to_string(),
+                "SMTP response exceeds limits or lacks CRLF"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_text_is_independent_of_framing_and_encoding() {
+        let bytes = b"250-first\r\n250 caf\xe9\r\n550 \xff\r\n";
+        let mut reader = futures_util::io::Cursor::new(bytes);
+        let reply = AsyncSmtpConnection::read_reply(&mut reader, 0).await.unwrap();
+        assert_eq!(u16::from(reply.code()), 250);
+        assert_eq!(reply.message().collect::<Vec<_>>(), ["first", "caf�"]);
+        assert_eq!(reply.original_lines(), &[(1, b"caf\xe9".to_vec())]);
+        let reply = AsyncSmtpConnection::read_reply(&mut reader, 0).await.unwrap();
+        assert_eq!(u16::from(reply.code()), 550);
+        assert_eq!(reply.original_lines(), &[(0, vec![255])]);
+        for broken in [b"250-\xff\r\n".as_slice(), b"250-\xff\r\n550 no\r\n", b"250\xff\r\n"] {
+            let mut reader = futures_util::io::Cursor::new(broken);
+            let error = AsyncSmtpConnection::read_reply(&mut reader, 0).await.unwrap_err();
+            assert_eq!(error.unparsed_response().unwrap().bytes(), broken);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unread_reply_hands_its_bytes_to_the_caller() {
+        let total = [b"250-".as_slice(), &vec![b'a'; 994], b"\r\n"]
+            .concat()
+            .repeat(100);
+        let long = [b"250 ".as_slice(), &vec![b'a'; 100_000], b"\r\n"].concat();
+        let cases = [
+            (
+                [total.as_slice(), b"250 more\r\n"].concat(),
+                total,
+                false,
+                "SMTP response exceeds its limit",
+            ),
+            (
+                b"334-YXV0aA==\r\n".to_vec(),
+                b"334-YXV0aA==\r\n".to_vec(),
+                false,
+                "Incomplete SMTP response",
+            ),
+            (vec![], vec![], false, "Incomplete SMTP response"),
+            (
+                long.clone(),
+                long[..100_001].to_vec(),
+                false,
+                "SMTP response exceeds limits or lacks CRLF",
+            ),
+            (
+                b"250 ok\n".to_vec(),
+                b"250 ok\n".to_vec(),
+                true,
+                "SMTP response exceeds limits or lacks CRLF",
+            ),
+            (
+                b"220-ok\r\n33".to_vec(),
+                b"220-ok\r\n33".to_vec(),
+                false,
+                "Incomplete SMTP response",
+            ),
+            (
+                b"25\xff caf\xff\r\n".to_vec(),
+                b"25\xff caf\xff\r\n".to_vec(),
+                true,
+                "Invalid SMTP response",
+            ),
+            (
+                b"250-banner\r\n334 c2VjcmV0\r\n".to_vec(),
+                b"250-banner\r\n334 c2VjcmV0\r\n".to_vec(),
+                true,
+                "Invalid SMTP response",
+            ),
+        ];
+        for (input, bytes, complete, reason) in cases {
+            let mut reader = BufReader::with_capacity(1, futures_util::io::Cursor::new(input));
+            let error = AsyncSmtpConnection::read_reply(&mut reader, 0)
+                .await
+                .unwrap_err();
+            let unread = error.unparsed_response().unwrap();
+            assert_eq!(unread.bytes(), bytes);
+            assert_eq!(unread.complete(), complete);
+            assert_eq!(unread.to_string(), reason);
+            assert_eq!(error.to_string(), format!("response error: {reason}"));
+            assert_eq!(
+                format!("{unread:?}"),
+                format!(
+                    "UnparsedResponse {{ reason: {reason:?}, len: {} }}",
+                    bytes.len()
+                )
+            );
+        }
     }
 }

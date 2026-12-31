@@ -147,6 +147,9 @@ pub struct Response {
     /// Server response string (optional)
     /// Handle multiline responses
     message: Vec<String>,
+    // Supplied transports can return non-UTF-8 reply text losslessly.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) original: zeroize::Zeroizing<Vec<(usize, Vec<u8>)>>,
 }
 
 impl FromStr for Response {
@@ -160,9 +163,20 @@ impl FromStr for Response {
 }
 
 impl Response {
+    /// Original text of non-UTF-8 lines, indexed from zero, without code or CRLF.
+    /// Available on replies read from a supplied transport.
+    pub fn original_lines(&self) -> &[(usize, Vec<u8>)] {
+        &self.original
+    }
+
+    /// Consume a reply without copying its potentially private text.
+    pub fn into_parts(self) -> (Code, Vec<String>) {
+        (self.code, self.message)
+    }
+
     /// Creates a new `Response`
     pub fn new(code: Code, message: Vec<String>) -> Response {
-        Response { code, message }
+        Response { code, message, original: Default::default() }
     }
 
     /// Tells if the response is positive
@@ -335,7 +349,8 @@ pub(crate) struct ResponseParser {
     /// Where the line that is being read starts in what was read of the reply
     line_start: usize,
     code: Option<Code>,
-    message: Vec<String>,
+    // Clear parsed text if a supplied reply fails before it can move to the caller.
+    message: zeroize::Zeroizing<Vec<String>>,
 }
 
 impl ResponseParser {
@@ -351,12 +366,18 @@ impl ResponseParser {
 
         let line = &read[self.line_start..];
         self.line_start = read.len();
-        parse_line(line)
-            .and_then(|(_, line)| self.push(line))
+        self.parse_line(line)
+            .map(|(_, response)| response)
             .map_err(|e| match e {
                 nom::Err::Error(e) | nom::Err::Failure(e) => error::response(e.to_string()),
                 nom::Err::Incomplete(_) => error::response("incomplete response"),
             })
+    }
+
+    /// Parse one complete CRLF-terminated line without rendering parser errors.
+    pub(crate) fn parse_line<'a>(&mut self, line: &'a str) -> IResult<&'a str, Option<Response>> {
+        let (rest, line) = parse_line(line)?;
+        Ok((rest, self.push(line)?))
     }
 
     /// Adds a line to the reply. Returns the reply if that was its last line.
@@ -375,7 +396,8 @@ impl ResponseParser {
         self.message.push(text.into());
         Ok(last.then(|| Response {
             code,
-            message: mem::take(&mut self.message),
+            message: mem::take(&mut *self.message),
+            original: Default::default(),
         }))
     }
 }
@@ -498,6 +520,7 @@ mod test {
         assert_eq!(
             raw_response.parse::<Response>().unwrap(),
             Response {
+                original: Default::default(),
                 code: Code {
                     severity: Severity::PositiveCompletion,
                     category: Category::MailSystem,

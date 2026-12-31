@@ -119,6 +119,94 @@ enum CodecStatus {
     StartOfNewLine,
 }
 
+/// CRLF, line, transfer-mode and total-byte validation shared by DATA and BDAT.
+#[derive(Clone, Copy, Debug)]
+pub struct BodyValidator {
+    maximum: Option<usize>,
+    total: usize,
+    previous: Option<u8>,
+    allow_eight_bit: bool,
+    failed: bool,
+}
+impl BodyValidator {
+    /// Create a text validator with an optional cumulative byte bound for the negotiated envelope mode.
+    pub fn new(maximum: Option<usize>, allow_eight_bit: bool) -> Self {
+        Self {
+            maximum,
+            total: 0,
+            previous: None,
+            allow_eight_bit,
+            failed: false,
+        }
+    }
+    /// Validate one text chunk without retaining or transforming it.
+    pub fn validate(&mut self, bytes: &[u8]) -> Result<(), crate::transport::smtp::Error> {
+        use crate::transport::smtp::error;
+        if self.failed {
+            return Err(error::client("SMTP DATA encoder is retired"));
+        }
+        self.failed = true;
+        self.total = self
+            .total
+            .checked_add(bytes.len())
+            .filter(|n| self.maximum.is_none_or(|maximum| *n <= maximum))
+            .ok_or_else(|| error::client("SMTP DATA exceeds its byte limit"))?;
+        for &byte in bytes {
+            if byte == 0
+                || !self.allow_eight_bit && !byte.is_ascii()
+                || byte == b'\n' && self.previous != Some(b'\r')
+                || self.previous == Some(b'\r') && byte != b'\n'
+            {
+                return Err(error::client(
+                    "SMTP DATA violates the envelope or CRLF framing",
+                ));
+            }
+            self.previous = Some(byte);
+        }
+        self.failed = false;
+        Ok(())
+    }
+    /// Validate the end of a text message without normalizing it.
+    pub fn finish(mut self) -> Result<(), crate::transport::smtp::Error> {
+        self.failed |= self.total != 0 && self.previous != Some(b'\n');
+        if self.failed {
+            return Err(crate::transport::smtp::error::client(
+                "Incomplete SMTP DATA",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Incremental DATA transparency using the existing SMTP codec, for `write_data`.
+struct DataEncoder {
+    codec: ClientCodec,
+    validator: BodyValidator,
+}
+impl DataEncoder {
+    /// Create a DATA encoder with an optional cumulative byte bound for the negotiated envelope mode.
+    fn new(maximum: Option<usize>, allow_eight_bit: bool) -> Self {
+        Self {
+            codec: ClientCodec::new(),
+            validator: BodyValidator::new(maximum, allow_eight_bit),
+        }
+    }
+    /// Validate and encode one chunk; no body is retained.
+    fn encode(&mut self, bytes: &[u8]) -> Result<Vec<u8>, crate::transport::smtp::Error> {
+        self.validator.validate(bytes)?;
+        let mut output = Vec::with_capacity(bytes.len().checked_mul(2).ok_or_else(|| {
+            crate::transport::smtp::error::client("SMTP DATA chunk is too large")
+        })?);
+        self.codec.encode(bytes, &mut output);
+        Ok(output)
+    }
+    /// Finish the message and return its exact protocol terminator.
+    fn finish(self) -> Result<&'static [u8], crate::transport::smtp::Error> {
+        self.validator.finish()?;
+        Ok(self.codec.terminator())
+    }
+}
+
 /// Returns the string replacing all the CRLF with "\<CRLF\>"
 /// Used for debug displays
 #[cfg(feature = "tracing")]
@@ -139,6 +227,16 @@ pub(super) fn is_single_line(command: &str) -> bool {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn a_text_line_has_no_length_limit() {
+        let mut body = BodyValidator::new(None, false);
+        body.validate(&[b'a'; 998]).unwrap();
+        body.validate(&[b'a'; 5000]).unwrap();
+        body.validate(b"\r").unwrap();
+        body.validate(b"\n").unwrap();
+        body.finish().unwrap();
+    }
 
     #[test]
     fn test_codec() {
@@ -204,6 +302,39 @@ mod test {
         let mut codec = ClientCodec::new();
         codec.encode(b"hello\r.\rworld", &mut buf);
         assert_eq!(String::from_utf8(buf).unwrap(), "hello\r..\rworld");
+    }
+
+    #[test]
+    fn data_encoder_handles_crlf_split_and_terminal_errors() {
+        let mut encoder = DataEncoder::new(Some(100), false);
+        let mut out = encoder.encode(b".a\r").unwrap();
+        out.extend(encoder.encode(b"\n.").unwrap());
+        out.extend(encoder.encode(b"b\r\n").unwrap());
+        out.extend(encoder.finish().unwrap());
+        assert_eq!(out, b"..a\r\n..b\r\n.\r\n");
+        let mut encoder = DataEncoder::new(Some(3), false);
+        assert!(encoder.encode(b"1234").is_err());
+        assert!(encoder.encode(b"\r\n").is_err());
+        assert!(encoder.finish().is_err());
+        let mut encoder = DataEncoder::new(Some(100), false);
+        assert!(encoder.encode(b"bad\n").is_err());
+        let mut encoder = DataEncoder::new(Some(100), false);
+        assert!(encoder.encode(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn data_encoder_optional_bound_keeps_validation() {
+        let mut encoder = DataEncoder::new(None, false);
+        for _ in 0..10000 {
+            encoder.encode(b"body\r\n").unwrap();
+        }
+        assert_eq!(encoder.finish().unwrap(), b".\r\n");
+        assert!(
+            DataEncoder::new(Some(5), false)
+                .encode(b"body\r\n")
+                .is_err()
+        );
+        assert!(DataEncoder::new(None, false).encode(b"body\n").is_err());
     }
 
     #[test]
